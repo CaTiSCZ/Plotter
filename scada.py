@@ -36,6 +36,7 @@ from PyQt5.QtWidgets import (
     QScrollArea, QRadioButton, QButtonGroup, QFileDialog, QMessageBox, QComboBox
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QStandardItem, QStandardItemModel
 
 # Shared FDDS protocol core (vendored copy of the firmware repo's utils/fdds).
 # Single source of truth for packet/command enums, struct layouts and CRC so the
@@ -83,6 +84,7 @@ MAX_CAPTURE_PACKETS = BUFFER_SIZE // SAMPLES_PER_PACKET  # max pre+post packets 
 PLOT_SORT_MARGIN_SAMPLES = max(SAMPLES_PER_PACKET, int(round(0.1 / SAMPLING_PERIOD)))
 DEFAULT_AVG_LEN_MS = 1000 # could be overwritten by default_settings.py
 CCU_DEVICE_INDEX   = 0
+MAX_NODES          = 8
 DEFAULT_SOCKET_BACKEND = 'auto'
 DATA_SOCKET_RECV_TIMEOUT_S = 0.02
 DATA_SOCKET_DRAIN_TIMEOUT_S = 0.3
@@ -235,6 +237,30 @@ _DATA_PTP_BACK_STEPS = np.arange(SAMPLES_PER_PACKET - 1, -1, -1, dtype=np.int64)
 
 def _uses_v5_packet_format(info: dict | None) -> bool:
     return bool(info and info.get('fw_ver_major', 0) >= 5)
+
+def _parse_result_metadata(data: bytes, has_v5_fields: bool):
+    """Parse CCU node metadata, accepting both 4-node and 8-node result packets."""
+    node_count = GATHERING_DEVICES
+    for candidate in (MAX_NODES, GATHERING_DEVICES):
+        expected_size = (16 + candidate * (2 + ACQUISITION_CHANNELS)
+                         + (candidate * 2 if has_v5_fields else 0))
+        if len(data) == expected_size:
+            node_count = candidate
+            break
+
+    fs_off = 14
+    fl_off = fs_off + node_count * 2
+    if has_v5_fields:
+        pe_off = fl_off + node_count * 2
+        fault_latched = struct.unpack(f'<{node_count}H', data[fl_off:pe_off])
+    else:
+        pe_off = fl_off
+        fault_latched = (0,) * node_count
+    cem_off = pe_off + node_count * ACQUISITION_CHANNELS
+    fault_state = struct.unpack(f'<{node_count}H', data[fs_off:fl_off])
+    parity_errors = tuple(data[pe_off:cem_off])
+    crc_error_mask = data[cem_off] if cem_off < len(data) else 0
+    return fault_state, fault_latched, parity_errors, crc_error_mask
 
 def parse_id_packet(data):
     if len(data) < ID_HEADER_STRUCT.size:
@@ -392,6 +418,96 @@ class NumpyRing:
         # Yield python scalars in arrival order (matches deque iteration so list()
         # and slicing behave identically to the previous deque-backed columns).
         return iter(self._ordered().tolist())
+
+class CurveVisibilityComboBox(QComboBox):
+    """Checkable curve list with bulk show/hide actions."""
+    curveVisibilityChanged = pyqtSignal(object, bool)
+    FIRST_CURVE_INDEX = 3
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setModel(QStandardItemModel(self))
+        self.setEditable(True)
+        self.lineEdit().setReadOnly(True)
+        self.addItem('All curves')
+        self.addItem('No curves')
+        self.insertSeparator(2)
+        self.model().itemChanged.connect(self._item_changed)
+        self.view().pressed.connect(self._toggle_curve_item)
+        self.activated[int].connect(self._item_activated)
+        self._show_new_curves = True
+        self._items_by_key = {}
+        self._set_summary()
+
+    def add_curve(self, key, label: str):
+        existing = self._items_by_key.get(key)
+        if existing is not None:
+            return existing.checkState() == Qt.Checked
+        item = QStandardItem(label)
+        item.setData(key, Qt.UserRole)
+        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+        visible = self._show_new_curves
+        item.setCheckState(Qt.Checked if visible else Qt.Unchecked)
+        self.model().appendRow(item)
+        self._items_by_key[key] = item
+        self._set_summary()
+        return visible
+
+    def clear_curves(self):
+        model = self.model()
+        while model.rowCount() > self.FIRST_CURVE_INDEX:
+            model.removeRow(self.FIRST_CURVE_INDEX)
+        self._items_by_key.clear()
+        self._show_new_curves = True
+        self.setCurrentIndex(-1)
+        self._set_summary()
+
+    def _item_changed(self, item):
+        key = item.data(Qt.UserRole)
+        if key is None:
+            return
+        visible = item.checkState() == Qt.Checked
+        self.curveVisibilityChanged.emit(key, visible)
+        self._set_summary()
+
+    def _toggle_curve_item(self, index):
+        if index.row() < self.FIRST_CURVE_INDEX:
+            return
+        item = self.model().item(index.row())
+        if item is not None:
+            item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
+
+    def _item_activated(self, index: int):
+        if index in (0, 1):
+            visible = index == 0
+            self._show_new_curves = visible
+            model = self.model()
+            was_blocked = model.blockSignals(True)
+            changed = []
+            for row in range(self.FIRST_CURVE_INDEX, model.rowCount()):
+                item = model.item(row)
+                if item is not None:
+                    item.setCheckState(Qt.Checked if visible else Qt.Unchecked)
+                    changed.append(item.data(Qt.UserRole))
+            model.blockSignals(was_blocked)
+            for key in changed:
+                self.curveVisibilityChanged.emit(key, visible)
+        self.setCurrentIndex(-1)
+        self._set_summary()
+
+    def _set_summary(self):
+        model = self.model()
+        items = [model.item(row) for row in range(self.FIRST_CURVE_INDEX, model.rowCount())]
+        items = [item for item in items if item is not None]
+        visible = sum(item.checkState() == Qt.Checked for item in items)
+        total = len(items)
+        if visible == total:
+            text = 'Curves: all'
+        elif visible == 0:
+            text = 'Curves: none'
+        else:
+            text = f'Curves: {visible}/{total}'
+        self.lineEdit().setText(text)
 
 # Buffer container
 @dataclass
@@ -1096,21 +1212,8 @@ class Device:
                     bit_vals = (result_code >> bit_idx) & 1
                     samples.append([bit_vals])
 
-                # result_packet_t layout after value, derived from the shared
-                # constants GATHERING_DEVICES and ACQUISITION_CHANNELS. FW v5+
-                # inserts fault_latched[GATHERING_DEVICES] after fault_state.
-                fs_off = val_off + 2
-                fl_off = fs_off + GATHERING_DEVICES * 2
-                if _uses_v5_packet_format(getattr(self, 'info', None)):
-                    pe_off = fl_off + GATHERING_DEVICES * 2
-                    fault_latched = struct.unpack(f'<{GATHERING_DEVICES}H', data[fl_off:pe_off])
-                else:
-                    pe_off = fl_off
-                    fault_latched = (0,) * GATHERING_DEVICES
-                cem_off = pe_off + GATHERING_DEVICES * ACQUISITION_CHANNELS
-                fault_state = struct.unpack(f'<{GATHERING_DEVICES}H', data[fs_off:fl_off])
-                parity_errors = tuple(data[pe_off:cem_off])
-                crc_error_mask = data[cem_off] if cem_off < len(data) else 0
+                fault_state, fault_latched, parity_errors, crc_error_mask = _parse_result_metadata(
+                    data, _uses_v5_packet_format(getattr(self, 'info', None)))
                 # errs feeds the per-channel GUI error label (first self.channels values used).
                 errs = list(parity_errors)
 
@@ -1125,7 +1228,7 @@ class Device:
 
 # Manager of multiple devices
 class DeviceManager:
-    MAX_DEVICES = 5
+    MAX_DEVICES = MAX_NODES + 1
     def __init__(self, data_port:int = DEFAULT_DATA_PORT, socket_backend: str = DEFAULT_SOCKET_BACKEND,
                  data_rcvbuf: int = DATA_SOCKET_RCVBUF_BYTES):
         self._logger = logging.getLogger(__class__.__name__ if logger.application_logger is None else f'{logger.application_logger}.{__class__.__name__}')
@@ -1397,8 +1500,15 @@ class Plotter(QWidget):
         self.resize(1400, 800)
 
         root = QVBoxLayout(self)
-        cfg = QGridLayout()
-        root.addLayout(cfg)
+        device_scroll = QScrollArea()
+        device_scroll.setWidgetResizable(True)
+        device_scroll.setMaximumHeight(250)
+        device_panel = QWidget()
+        device_cfg = QGridLayout(device_panel)
+        for column, title in enumerate(('Device', 'Enabled', 'IP:port', 'Leader', 'Clock', 'Trigger / holdoff')):
+            device_cfg.addWidget(QLabel(title), 0, column)
+        device_scroll.setWidget(device_panel)
+        root.addWidget(device_scroll)
 
         self.device_labels: List[QLabel] = []
         self.device_edits: List[QLineEdit] = []
@@ -1411,28 +1521,29 @@ class Plotter(QWidget):
 
         for i in range(DeviceManager.MAX_DEVICES):
             lb = QLabel(f'Device {i}')
-            cfg.addWidget(lb, i, 0)
+            row = i + 1
+            device_cfg.addWidget(lb, row, 0)
             self.device_labels.append(lb)
 
             chk = QCheckBox('Enable')
             chk.setChecked(True)
-            cfg.addWidget(chk, i, 1)
+            device_cfg.addWidget(chk, row, 1)
             self.device_checks.append(chk)
             le = QLineEdit()
             le.setPlaceholderText('ip:port')
             if i == 0:
                 le.textChanged.connect(self._update_defaults)
-            cfg.addWidget(le, i, 2)
+            device_cfg.addWidget(le, row, 2)
             self.device_edits.append(le)
             rb = QRadioButton('Leader')
-            cfg.addWidget(rb, i, 3)
+            device_cfg.addWidget(rb, row, 3)
             self.leader_buttons.addButton(rb, i)
 
             cb_clock_settings = QComboBox()
             cb_clock_settings.addItems(CLOCK_SETTINGS)
             cb_clock_settings.setCurrentIndex(0)
             cb_clock_settings.currentTextChanged.connect(lambda text, row=i: self._update_clock_settings(row, CLOCK_SETTINGS.index(text)))
-            cfg.addWidget(cb_clock_settings, i, 4)
+            device_cfg.addWidget(cb_clock_settings, row, 4)
             self.device_clock_settings.append(cb_clock_settings)
 
             trig_box = QHBoxLayout()
@@ -1449,32 +1560,30 @@ class Plotter(QWidget):
             sb_holdoff.editingFinished.connect(lambda row=i: self._update_trigger_settings(row))
             trig_box.addWidget(sb_holdoff)
             self.device_trigger_holdoff.append(sb_holdoff)
-            cfg.addLayout(trig_box, i, 5)
+            device_cfg.addLayout(trig_box, row, 5)
 
         self.leader_buttons.buttonClicked[int].connect(self._leader_changed)
 
-        cfg.addWidget(QLabel('Receiver addr:port'), 0, 6)
+        cfg = QGridLayout()
+        root.addLayout(cfg)
+        cfg.addWidget(QLabel('Receiver addr:port'), 0, 0)
         self.receiver_edit = QLineEdit(f'0.0.0.0:{DEFAULT_DATA_PORT}')
-        cfg.addWidget(self.receiver_edit, 0, 7)
+        cfg.addWidget(self.receiver_edit, 0, 1)
 
-        cfg.addWidget(QLabel('Measurement number'), 2, 6)
+        cfg.addWidget(QLabel('Measurement number'), 0, 2)
         self.measurement_number_edit = QLineEdit(f'0')
-        cfg.addWidget(self.measurement_number_edit, 2, 7)
+        cfg.addWidget(self.measurement_number_edit, 0, 3)
 
         self.apply_btn = QPushButton('Apply Device List')
-        cfg.addWidget(self.apply_btn, DeviceManager.MAX_DEVICES, 2)
+        cfg.addWidget(self.apply_btn, 0, 4)
         self.apply_btn.clicked.connect(self._apply_devices)
 
-        #self.get_clock_config_btn = QPushButton('Get clock config')
-        #cfg.addWidget(self.get_clock_config_btn, DeviceManager.MAX_DEVICES, 4)
-        #self.get_clock_config_btn.clicked.connect(self._get_clock_config)
-
         self.save_clock_config_btn = QPushButton('Save clock config')
-        cfg.addWidget(self.save_clock_config_btn, DeviceManager.MAX_DEVICES, 4)
+        cfg.addWidget(self.save_clock_config_btn, 0, 5)
         self.save_clock_config_btn.clicked.connect(self._save_clock_config)
 
         self.save_trigger_config_btn = QPushButton('Save trigger config')
-        cfg.addWidget(self.save_trigger_config_btn, DeviceManager.MAX_DEVICES, 5)
+        cfg.addWidget(self.save_trigger_config_btn, 0, 6)
         self.save_trigger_config_btn.clicked.connect(self._save_trigger_config)
 
         btns = QHBoxLayout()
@@ -1572,6 +1681,10 @@ class Plotter(QWidget):
         self.clip_to_view_chk.setChecked(True)
         self.clip_to_view_chk.setToolTip('Only draw the part of each curve inside the visible x-range (huge win when zoomed in).')
         btns.addWidget(self.clip_to_view_chk)
+        self.curve_visibility_combo = CurveVisibilityComboBox()
+        self.curve_visibility_combo.setToolTip('Show all curves, hide all curves, or toggle individual curves.')
+        self.curve_visibility_combo.curveVisibilityChanged.connect(self._set_curve_visible)
+        btns.addWidget(self.curve_visibility_combo)
 
         # System monitoring state
         self._system_poll_count = 0
@@ -1731,6 +1844,9 @@ class Plotter(QWidget):
         self.manager.clear()
         self.ax.clear()
         self.curves.clear()
+        self.ax_result.clear()
+        self.ax_result_curves.clear()
+        self.curve_visibility_combo.clear_curves()
         count = 0
         for chk, le in zip(self.device_checks,self.device_edits):
             if not chk.isChecked():
@@ -1849,6 +1965,14 @@ class Plotter(QWidget):
             else:
                 plot.setDownsampling(ds=factor, auto=False, mode=mode)
             plot.setClipToView(clip)
+
+    def _set_curve_visible(self, key, visible: bool):
+        if isinstance(key, tuple) and key[0] == 'result':
+            curve = self.ax_result_curves.get(key[1])
+        else:
+            curve = self.curves.get(key)
+        if curve is not None:
+            curve.setVisible(visible)
 
     def _start_sampling(self):
         n = self.sample_spin.value()
@@ -2420,6 +2544,7 @@ class Plotter(QWidget):
                 dev.buffer.result_crc_error_mask.clear()
         self.ax.clear()
         self.curves.clear()
+        self.curve_visibility_combo.clear_curves()
 
         #if hasattr(self, 'ax_result'):
         self.ax_result.clear()
@@ -2544,10 +2669,11 @@ class Plotter(QWidget):
                 w = csv.writer(f)
                 header = ['time', 'ptp_ns'] + [f'ch{c}' for c in range(dev.channels)]
                 if has_result_meta:
-                    n_fault = GATHERING_DEVICES
-                    n_parity = GATHERING_DEVICES * ACQUISITION_CHANNELS
+                    n_fault = len(result_fault_state[0]) if result_fault_state else GATHERING_DEVICES
+                    n_latched = len(result_fault_latched[0]) if result_fault_latched else n_fault
+                    n_parity = len(result_parity_errors[0]) if result_parity_errors else n_fault * ACQUISITION_CHANNELS
                     header += [f'fault_state{d}' for d in range(n_fault)]
-                    header += [f'fault_latched{d}' for d in range(n_fault)]
+                    header += [f'fault_latched{d}' for d in range(n_latched)]
                     header += [f'parity_n{p // ACQUISITION_CHANNELS}c{p % ACQUISITION_CHANNELS}' for p in range(n_parity)]
                     header += ['crc_error_mask']
                 w.writerow(header)
@@ -2667,9 +2793,12 @@ class Plotter(QWidget):
                     for ch in range(dev.channels):
                         key = (ip, ch)
                         if key not in self.curves:
-                            self.curves[key] = self.ax.plot(pen=Plotter.Colors[len(self.curves)], name=f'{ip}[{ch}]')
+                            curve_name = f'{ip}[{ch}]'
+                            pen = Plotter.Colors[len(self.curves) % len(Plotter.Colors)]
+                            visible = self.curve_visibility_combo.add_curve(key, curve_name)
+                            self.curves[key] = self.ax.plot(pen=pen, name=curve_name)
+                            self.curves[key].setVisible(visible)
 
-                        #y = np.array(buf.signal[ch + 1])[-len(x):]
                         raw = np.array(buf.signal[ch + 1], dtype=float)
                         if order_perm is not None:
                             raw = raw[order_perm]
@@ -2695,13 +2824,6 @@ class Plotter(QWidget):
                         else:
                             y = raw * gain
                             y += offset
-                        if key not in self.curves:
-                            pen = pg.mkPen(Plotter.Colors[len(self.curves)], width=2)
-                            curve_name = f'{ip}[{ch}]'
-                            if unit:
-                                curve_name += f' [{unit}]'
-                            self.curves[key] = self.ax.plot(pen=pen, name=curve_name)
-
                         avgs[ch] = np.mean(y[-min(len(y), SAMPLES_PER_PACKET * DEFAULT_AVG_LEN_MS):])
                         self.curves[key].setData(x[-len(y):], y)
                 
@@ -2776,7 +2898,10 @@ class Plotter(QWidget):
                     for bit_idx in range(dev.channels):
                         if bit_idx not in self.ax_result_curves:
                             color = Plotter.Colors[len(self.ax_result_curves) % len(Plotter.Colors)]
+                            key = ('result', bit_idx)
+                            visible = self.curve_visibility_combo.add_curve(key, f'Detection bit {bit_idx}')
                             self.ax_result_curves[bit_idx] = self.ax_result.plot(pen=color, name=f'bit{bit_idx}')
+                            self.ax_result_curves[bit_idx].setVisible(visible)
                             #self.ax_result_curves[bit_idx] = self.ax_result.step(pen=color, where='post', name=f'bit{bit_idx}')
 
                         #bit_vals = ((byte_values >> bit_idx) & 1).astype(float)

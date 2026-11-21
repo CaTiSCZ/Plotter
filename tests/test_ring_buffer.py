@@ -17,6 +17,7 @@ import os
 import sys
 import csv
 import io
+import struct
 from collections import deque
 
 import numpy as np
@@ -431,6 +432,27 @@ def test_plot_sort_order():
     o, _ = scada.plot_sort_order(dup, None, margin=margin)
     check("ascending duplicates -> identity (None)", o is None)
 
+def test_result_metadata_layout():
+    print("test_result_metadata_layout")
+    check("device capacity includes CCU plus eight nodes",
+          scada.DeviceManager.MAX_DEVICES == scada.MAX_NODES + 1 == 9)
+    for node_count in (scada.GATHERING_DEVICES, scada.MAX_NODES):
+        for has_v5_fields in (False, True):
+            data = bytearray(14)
+            fault_state = tuple(range(100, 100 + node_count))
+            data.extend(struct.pack(f'<{node_count}H', *fault_state))
+            fault_latched = tuple(range(200, 200 + node_count))
+            if has_v5_fields:
+                data.extend(struct.pack(f'<{node_count}H', *fault_latched))
+            parity_errors = tuple(range(node_count * scada.ACQUISITION_CHANNELS))
+            data.extend(parity_errors)
+            data.extend((0xA5, 0x5A))  # crc-error and missing masks
+
+            parsed = scada._parse_result_metadata(bytes(data), has_v5_fields)
+            expected_latched = fault_latched if has_v5_fields else (0,) * node_count
+            check(f"{node_count}-node {'v5' if has_v5_fields else 'legacy'} metadata",
+                  parsed == (fault_state, expected_latched, parity_errors, 0xA5))
+
 
 def main():
     test_numpyring_vs_deque()
@@ -443,6 +465,7 @@ def main():
     test_csv_node()
     test_csv_result()
     test_plot_sort_order()
+    test_result_metadata_layout()
     print()
     if _fail:
         print(f"FAILED: {_fail} check(s) failed")

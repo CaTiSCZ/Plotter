@@ -82,5 +82,6 @@
         "xtr1common": "cpp",
         "xutility": "cpp"
     },
-    "python-envs.defaultEnvManager": "ms-python.python:system"
+    "python-envs.defaultEnvManager": "ms-python.python:system",
+    "chat.disableAIFeatures": false
 }
