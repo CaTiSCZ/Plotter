@@ -1504,15 +1504,21 @@ class Plotter(QWidget):
         self.resize(1400, 800)
 
         root = QVBoxLayout(self)
-        device_scroll = QScrollArea()
-        device_scroll.setWidgetResizable(True)
-        device_scroll.setMaximumHeight(250)
+        self.device_toggle_btn = QPushButton()
+        self.device_toggle_btn.setCheckable(True)
+        self.device_toggle_btn.setFlat(True)
+        self.device_toggle_btn.setStyleSheet('text-align:left; padding:2px')
+        self.device_toggle_btn.toggled.connect(self._toggle_devices)
+        root.addWidget(self.device_toggle_btn)
+
+        self.device_scroll = QScrollArea()
+        self.device_scroll.setWidgetResizable(True)
         device_panel = QWidget()
         device_cfg = QGridLayout(device_panel)
         for column, title in enumerate(('Device', 'Enabled', 'IP:port', 'Leader', 'Clock', 'Trigger / holdoff')):
             device_cfg.addWidget(QLabel(title), 0, column)
-        device_scroll.setWidget(device_panel)
-        root.addWidget(device_scroll)
+        self.device_scroll.setWidget(device_panel)
+        root.addWidget(self.device_scroll)
 
         self.device_labels: List[QLabel] = []
         self.device_edits: List[QLineEdit] = []
@@ -1565,6 +1571,9 @@ class Plotter(QWidget):
             trig_box.addWidget(sb_holdoff)
             self.device_trigger_holdoff.append(sb_holdoff)
             device_cfg.addLayout(trig_box, row, 5)
+
+        self.device_scroll.setFixedHeight(device_panel.sizeHint().height() + 2 * self.device_scroll.frameWidth())
+        self.device_toggle_btn.setChecked(True)
 
         self.leader_buttons.buttonClicked[int].connect(self._leader_changed)
 
@@ -1792,6 +1801,10 @@ class Plotter(QWidget):
     def closeEvent(self, event):
         self.manager.shutdown()
         super().closeEvent(event)
+
+    def _toggle_devices(self, checked: bool):
+        self.device_scroll.setVisible(checked)
+        self.device_toggle_btn.setText(('▼' if checked else '▶') + ' Device settings')
 
     def _toggle_log(self, checked: bool):
         """Show or hide the log pane. When hidden the graph reclaims the space."""
