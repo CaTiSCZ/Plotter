@@ -19,6 +19,7 @@ logs
 
 RICE_mereni
 default_settings.py
+device_settings.json
 
 # generated tests
 tests/send_test_data/*.csv

@@ -1,6 +1,8 @@
 DEFAULT_FIRST_IP = "192.168.137.120"
 DEFAULT_LEADER = 1
 # Startup count includes the CCU; capacity is one CCU plus eight nodes.
+# The device addresses and enabled states saved by Apply Device List in
+# device_settings.json (next to the script/executable) override these defaults.
 DEVICES_COUNT = 5
 DEFAULT_AVG_LEN_MS = 1000
 DEFAULT_PRETRIGGER_PACKETS = 0   ## default pre-trigger packets captured before the trigger (range 0..PTP_TRIGGER_RING_PACKETS)

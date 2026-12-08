@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import logger
 import importlib
-import asyncio, struct, socket, sys, time, threading, csv, os, tempfile
+import asyncio, struct, socket, sys, time, threading, csv, os, tempfile, json
 from collections import deque
 from dataclasses import dataclass
 from typing import Dict, Tuple, List
@@ -56,6 +56,10 @@ from fdds.crc import crc16_ccitt
 APPLICATION_NAME = 'Eaton FDDS SCADA'
 APPLICATION_VERSION = '1.13.3'
 APPLICATION_TITLE = f"{APPLICATION_NAME} v{APPLICATION_VERSION}"
+DEVICE_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__)),
+    'device_settings.json',
+)
 
 # Constants (protocol-level values sourced from the shared fdds core)
 DEFAULT_CMD_PORT   = UDP_CMD_PORT
@@ -1576,7 +1580,7 @@ class Plotter(QWidget):
 
         self.apply_btn = QPushButton('Apply Device List')
         cfg.addWidget(self.apply_btn, 0, 4)
-        self.apply_btn.clicked.connect(self._apply_devices)
+        self.apply_btn.clicked.connect(lambda: self._apply_devices())
 
         self.save_clock_config_btn = QPushButton('Save clock config')
         cfg.addWidget(self.save_clock_config_btn, 0, 5)
@@ -1816,11 +1820,10 @@ class Plotter(QWidget):
             try:
                 if not port:
                     port = self.default_cmd_port
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.connect((ip, port))
-                my_ip = s.getsockname()[0]
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect((ip, port))
+                    my_ip = s.getsockname()[0]
                 self._logger.debug(f'Detected local IP: {my_ip}')
-                s.close()
             except socket.error as e:
                 self._logger.debug(f'Can not detect local IP for {ip}:{port}, because of socket error "{e}", using default receiver address.')
                 my_ip = None
@@ -1840,7 +1843,72 @@ class Plotter(QWidget):
         except:
             pass
 
-    def _apply_devices(self):
+    def _load_device_settings(self):
+        try:
+            with open(DEVICE_CONFIG_PATH, encoding='utf-8') as config_file:
+                config = json.load(config_file)
+            devices = config['devices']
+            if (not isinstance(devices, list) or not 1 <= len(devices) <= len(self.device_edits)
+                    or any(not isinstance(device, dict)
+                           or not isinstance(device.get('address'), str)
+                           or not isinstance(device.get('enabled'), bool)
+                           for device in devices)):
+                raise ValueError('invalid device list')
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._logger.error(f'Cannot load device settings from {DEVICE_CONFIG_PATH}: {exc}')
+            return
+
+        first_address = devices[0]['address'].strip()
+        if first_address:
+            self._update_defaults(first_address.split(':', 1)[0] + ':')
+        for device, edit, check in zip(devices, self.device_edits, self.device_checks):
+            previous = edit.blockSignals(True)
+            try:
+                edit.setText(device['address'])
+            finally:
+                edit.blockSignals(previous)
+            check.setChecked(device['enabled'])
+        self._logger.info(f'Loaded device settings from {DEVICE_CONFIG_PATH}')
+
+    def _save_device_settings(self):
+        config = {'devices': [
+            {'address': edit.text(), 'enabled': check.isChecked()}
+            for edit, check in zip(self.device_edits, self.device_checks)
+        ]}
+        tmp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w', encoding='utf-8', dir=os.path.dirname(DEVICE_CONFIG_PATH),
+                prefix='.device_settings_', suffix='.tmp', delete=False,
+            ) as config_file:
+                tmp_name = config_file.name
+                json.dump(config, config_file, indent=2)
+                config_file.write('\n')
+            os.replace(tmp_name, DEVICE_CONFIG_PATH)
+            tmp_name = None
+            self._logger.info(f'Saved device settings to {DEVICE_CONFIG_PATH}')
+        except OSError as exc:
+            self._logger.error(f'Cannot save device settings to {DEVICE_CONFIG_PATH}: {exc}')
+        finally:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError as exc:
+                    self._logger.warning(f'Cannot remove temporary device settings {tmp_name}: {exc}')
+
+    def _initialize_devices(self, first_ip, devices_count, debug):
+        self._update_defaults(first_ip + ':')
+        for i, checkbox in enumerate(self.device_checks):
+            checkbox.setChecked(i < devices_count)
+        self._load_device_settings()
+        if debug:
+            for i, checkbox in enumerate(self.device_checks):
+                checkbox.setChecked(i == 0)
+        self._apply_devices(save=False)
+
+    def _apply_devices(self, save=True):
         self.manager.clear()
         self.ax.clear()
         self.curves.clear()
@@ -1866,6 +1934,8 @@ class Plotter(QWidget):
             except:
                 self._logger.warning(f'Bad entry: {txt}')
         self._logger.info(f'Applied {count} devices')
+        if save:
+            self._save_device_settings()
 
     def _ping_all(self):
         for ip,ok in self.manager.ping_all().items():
@@ -3054,15 +3124,9 @@ def main(argv):
         manager.set_loop_thread(loop_thread)
         loop_thread.start()
         def autoinit():
-            gui._update_defaults(DEFAULT_FIRST_IP + ':')
             debug = len(argv) > 1 and argv[1] == "DEBUG"
-            for i, checkbox in enumerate(gui.device_checks):
-                if debug:
-                    checkbox.setChecked(i in (0,))
-                else:
-                    checkbox.setChecked(i < DEVICES_COUNT)
+            gui._initialize_devices(DEFAULT_FIRST_IP, DEVICES_COUNT, debug)
             gui.leader_buttons.button(DEFAULT_LEADER).setChecked(True)
-            gui._apply_devices()
             gui._apply_config()
             gui.sample_spin.setValue(int(DEFAULT_POSTTRIGGER_PACKETS))
             gui.pretrigger_spin.setValue(int(DEFAULT_PRETRIGGER_PACKETS))
