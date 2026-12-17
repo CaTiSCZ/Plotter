@@ -156,6 +156,31 @@ class RemoteControlGuiTests(unittest.TestCase):
             self.assertIsNone(device.last_alg_config_error)
             self.assertIsNone(device.last_ack_error)
 
+    def test_alg_config_falls_back_to_small_section_when_all_times_out(self):
+        self.manager.add_device('127.0.0.2')
+        device = self.manager.devices['127.0.0.2']
+        device.role = 'ccu'
+        sections = scada.fdds_alg_config.sections_for_device('ccu')
+        smallest = min(sections, key=lambda section: section.size)
+        tag = scada.fdds_alg_config.DEVICE_TABLES['ccu']['tag']
+
+        def read_section(section_id):
+            if section_id == 0xFF:
+                device.last_alg_config_error = 'test timeout for all'
+                return None
+            section = next(item for item in sections if item.id == section_id)
+            device.last_alg_config_error = None
+            return {'tag': tag, 'schema': 1, 'section': section_id, 'body': bytes(section.size)}
+
+        with patch.object(device, 'get_alg_config_section', side_effect=read_section) as read, \
+             patch.object(self.plotter._logger, 'warning') as warning:
+            snapshot = self.plotter._read_alg_config_snapshot(device)
+        self.assertEqual(snapshot['device'], 'ccu')
+        self.assertEqual(set(snapshot['sections']), {section.name for section in sections})
+        self.assertEqual([call.args[0] for call in read.call_args_list[:2]], [0xFF, smallest.id])
+        self.assertEqual(read.call_count, 1 + len(sections))
+        self.assertIn('test timeout for all', warning.call_args.args[0])
+
     def test_command_skips_unrelated_ack_before_alg_config(self):
         self.manager.add_device('127.0.0.2')
         device = self.manager.devices['127.0.0.2']

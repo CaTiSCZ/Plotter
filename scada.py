@@ -5986,12 +5986,28 @@ class Plotter(QWidget):
 
     def _read_alg_config_snapshot(self, dev: Device) -> dict:
         """Read current algorithm sections in utils/alg_config.py export format."""
+        prefetched = {}
         hdr = dev.get_alg_config_section(0xFF)
         if hdr is None:
             detail = getattr(dev, 'last_alg_config_error', None) or 'Chybí platná odpověď.'
-            raise RuntimeError(
-                f'Zařízení {dev.ip}: nelze načíst hlavičku alg_config '
-                f'(GET_ALG_CONFIG={int(CMD.GET_ALG_CONFIG)}, sekce 0xFF). {detail}')
+            role = getattr(dev, 'role', None)
+            if role in fdds_alg_config.DEVICE_TABLES:
+                probe = min(fdds_alg_config.sections_for_device(role), key=lambda section: section.size)
+                candidate = dev.get_alg_config_section(probe.id)
+                if candidate is not None and fdds_alg_config.device_for_tag(candidate['tag']) == role:
+                    hdr = candidate
+                    prefetched[probe.id] = candidate
+                    self._logger.warning(
+                        f'Zařízení {dev.ip}: čtení celého alg_config (0xFF) selhalo: {detail} '
+                        f'Pokračuji po sekcích, hlavička načtena ze sekce {probe.name} (0x{probe.id:02X}).')
+                else:
+                    probe_detail = (getattr(dev, 'last_alg_config_error', None)
+                                    or 'Odpověď neodpovídá očekávanému typu zařízení.')
+                    detail += f' Záložní čtení sekce {probe.name} (0x{probe.id:02X}): {probe_detail}'
+            if hdr is None:
+                raise RuntimeError(
+                    f'Zařízení {dev.ip}: nelze načíst hlavičku alg_config '
+                    f'(GET_ALG_CONFIG={int(CMD.GET_ALG_CONFIG)}, sekce 0xFF). {detail}')
 
         tag = int(hdr.get('tag', 0))
         schema = int(hdr.get('schema', 0))
@@ -6014,7 +6030,9 @@ class Plotter(QWidget):
         missing_sections = []
         section_errors = {}
         for sec in fdds_alg_config.sections_for_device(device_name):
-            res = dev.get_alg_config_section(sec.id)
+            res = prefetched.get(sec.id)
+            if res is None:
+                res = dev.get_alg_config_section(sec.id)
             if res is None:
                 missing_sections.append(sec.name)
                 section_errors[sec.name] = (
