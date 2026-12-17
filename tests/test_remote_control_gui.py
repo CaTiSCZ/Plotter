@@ -2,6 +2,7 @@
 import json
 import base64
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -126,6 +127,120 @@ class RemoteControlGuiTests(unittest.TestCase):
                     self.assertEqual(payload['devices'][0]['ip'], ip)
                     self.assertEqual(payload['devices'][0]['calibration'], calibration)
             error_dialog.assert_not_called()
+
+    def test_alg_config_read_diagnostics(self):
+        self.manager.add_device('127.0.0.2')
+        device = self.manager.devices['127.0.0.2']
+        code = int(scada.CMD.GET_ALG_CONFIG)
+        ack = struct.pack('<HHI', device.PKT_TYPE_ACK, 0x1234, code)
+        header = struct.pack('<HHB', 0x1234, 1, 0xFF)
+        cases = (
+            (None, 'timeoutu'),
+            (b'', 'Krátká ACK'),
+            (b'abc', 'přijato 3 B'),
+            (struct.pack('<HHI', 99, 0, code), 'packet_type=99'),
+            (struct.pack('<HHI', 0, 0, code + 1), f'cmd={code + 1}'),
+            (ack, 'payload má 0 B'),
+            (ack + b'abcd', 'minimum je 5 B'),
+            (ack + struct.pack('<HHB', 0x1234, 1, 2), 'jinou sekci'),
+        )
+        for reply, detail in cases:
+            with self.subTest(reply=reply), patch.object(device, '_send_cmd', return_value=reply):
+                with self.assertRaises(RuntimeError) as error:
+                    self.plotter._read_alg_config_snapshot(device)
+                self.assertIn(detail, str(error.exception))
+                self.assertIn('sekce 0xFF', str(error.exception))
+                self.assertIn(device.ip, str(error.exception))
+        with patch.object(device, '_send_cmd', return_value=ack + header):
+            self.assertEqual(device.get_alg_config_section(0xFF)['schema'], 1)
+            self.assertIsNone(device.last_alg_config_error)
+            self.assertIsNone(device.last_ack_error)
+
+    def test_save_calibration_partial_save_or_discard(self):
+        for ip in ('127.0.0.2', '127.0.0.3', '127.0.0.4'):
+            self.manager.add_device(ip)
+        calibration = {'channels': []}
+
+        def read_algorithm(device):
+            if device.ip == '127.0.0.3':
+                raise RuntimeError('test read failure')
+            return {'sections': {}}
+
+        message_box_class = scada.QMessageBox
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(self.plotter, '_calibration_from_loaded_id', return_value=calibration), \
+             patch.object(self.plotter, '_read_alg_config_snapshot', side_effect=read_algorithm), \
+             patch.object(self.plotter, '_identity_from_loaded_id', return_value={}), \
+             patch.object(message_box_class, 'critical') as critical:
+            for save in (True, False):
+                with self.subTest(save=save):
+                    path = os.path.join(directory, f'partial_{save}.json')
+
+                    def check_dialog(dialog):
+                        self.assertIn('127.0.0.3', dialog.text())
+                        self.assertEqual({button.text() for button in dialog.buttons()},
+                                         {'Uložit zbytek', 'Zahodit zbytek'})
+                        self.assertEqual(dialog.defaultButton().text(), 'Zahodit zbytek')
+                        return 0
+
+                    def clicked_button(dialog):
+                        label = 'Uložit zbytek' if save else 'Zahodit zbytek'
+                        return next(button for button in dialog.buttons() if button.text() == label)
+
+                    with patch.object(scada.QFileDialog, 'getSaveFileName', return_value=(path, '')), \
+                         patch.object(message_box_class, 'exec_', check_dialog), \
+                         patch.object(message_box_class, 'clickedButton', clicked_button):
+                        self.plotter._save_calibration_bundle()
+                    self.assertEqual(os.path.exists(path), save)
+                    if save:
+                        with open(path, encoding='utf-8') as saved_file:
+                            payload = json.load(saved_file)
+                        self.assertEqual([device['ip'] for device in payload['devices']],
+                                         ['127.0.0.2', '127.0.0.4'])
+                        self.assertEqual(payload['read_errors'],
+                                         [{'ip': '127.0.0.3', 'error': 'test read failure'}])
+            critical.assert_not_called()
+
+    def test_save_calibration_all_failed_and_remote_preserve_file(self):
+        self.manager.add_device('127.0.0.2')
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(self.plotter, '_calibration_from_loaded_id', return_value={}), \
+             patch.object(self.plotter, '_read_alg_config_snapshot',
+                          side_effect=RuntimeError('test read failure')), \
+             patch.object(scada.QMessageBox, 'critical') as critical:
+            path = os.path.join(directory, 'existing.json')
+            with open(path, 'w', encoding='utf-8') as existing_file:
+                existing_file.write('existing content')
+            with patch.object(scada.QFileDialog, 'getSaveFileName', return_value=(path, '')):
+                self.plotter._save_calibration_bundle()
+            critical.assert_called_once()
+            self.assertIn('všech zařízení', critical.call_args.args[2])
+            critical.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, 'test read failure'):
+                self.plotter._save_calibration_bundle(path=path)
+            critical.assert_not_called()
+            with open(path, encoding='utf-8') as existing_file:
+                self.assertEqual(existing_file.read(), 'existing content')
+
+    def test_alg_config_missing_sections_have_reasons(self):
+        self.manager.add_device('127.0.0.2')
+        device = self.manager.devices['127.0.0.2']
+        tag = scada.fdds_alg_config.DEVICE_TABLES['node']['tag']
+        sections = scada.fdds_alg_config.sections_for_device('node')
+
+        def read_section(section_id):
+            if section_id == 0xFF:
+                return {'tag': tag, 'schema': 1, 'body': b''}
+            section = next(item for item in sections if item.id == section_id)
+            return {'tag': tag, 'schema': 1,
+                    'body': bytes(section.size) if section == sections[0] else b''}
+
+        with patch.object(device, 'get_alg_config_section', side_effect=read_section):
+            snapshot = self.plotter._read_alg_config_snapshot(device)
+        self.assertIn(sections[0].name, snapshot['sections'])
+        self.assertEqual(snapshot['missing_sections'], [section.name for section in sections[1:]])
+        for section in sections[1:]:
+            self.assertIn(f'minimum je {section.size} B', snapshot['section_errors'][section.name])
 
     def test_flush_buffers_manual_and_remote_preserves_measurement(self):
         registry = self.plotter._remote_widget_registry()

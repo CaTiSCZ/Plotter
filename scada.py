@@ -1143,11 +1143,27 @@ class Device:
 
     def get_alg_config_section(self, section_id: int) -> dict | None:
         """Read one section of current (RAM) algorithm parameters."""
+        self.last_alg_config_error = None
         res = self._send_cmd_with_ack(int(CMD.GET_ALG_CONFIG), bytes([section_id & 0xFF]))
         if res is None:
+            self.last_alg_config_error = getattr(self, 'last_ack_error', None) or 'Chybí platná ACK odpověď.'
             return None
-        _state, extra = res
-        return self._parse_alg_get(extra)
+        state, extra = res
+        parsed = self._parse_alg_get(extra)
+        if parsed is None:
+            self.last_alg_config_error = (
+                f'ACK přišla, ale alg_config payload má {len(extra)} B, minimum je 5 B '
+                f'(state=0x{state:04X}, payload={extra.hex(" ") or "<prázdný>"}). '
+                'Příčina není v ACK uvedena; možný nepodporovaný požadavek nebo jiné FW rozhraní.')
+        elif parsed['section'] != (section_id & 0xFF):
+            self.last_alg_config_error = (
+                f'ACK obsahuje jinou sekci: 0x{parsed["section"]:02X}, '
+                f'očekávána 0x{section_id & 0xFF:02X} '
+                f'(tag=0x{parsed["tag"]:04X}, schema={parsed["schema"]}, state=0x{state:04X}).')
+        else:
+            return parsed
+        self._logger.warning(f'Dev {self.ip} GET_ALG_CONFIG: {self.last_alg_config_error}')
+        return None
 
     @staticmethod
     def _parse_alg_get_saved(extra: bytes) -> dict | None:
@@ -1842,13 +1858,25 @@ class Device:
 
     def _send_cmd_with_ack(self, code:int, payload:bytes=b''):
         """Send a command and return (state, extra_bytes) from the ACK, or None."""
+        self.last_ack_error = None
         resp = self._send_cmd(code, payload)
-        if not resp or len(resp) < 8:
-            return None
-        packet_type, state, ack_cmd = struct.unpack('<HHI', resp[:8])
-        if packet_type != self.PKT_TYPE_ACK or ack_cmd != code:
-            return None
-        return (state, resp[8:])
+        if resp is None:
+            reason = f'Žádná odpověď do timeoutu {RECV_TIMEOUT_S:g} s.'
+        elif len(resp) < 8:
+            reason = f'Krátká ACK: přijato {len(resp)} B, minimum je 8 B.'
+        else:
+            packet_type, state, ack_cmd = struct.unpack('<HHI', resp[:8])
+            if packet_type == self.PKT_TYPE_ACK and ack_cmd == code:
+                return (state, resp[8:])
+            reason = (
+                f'Nesouhlasí ACK: packet_type={packet_type} (očekáváno {self.PKT_TYPE_ACK}), '
+                f'cmd={ack_cmd} (očekáváno {code}), state=0x{state:04X}.')
+        raw = resp[:64].hex(' ') if resp else '<žádná data>'
+        self.last_ack_error = (
+            f'{self.ip}:{self.cmd_port}, cmd={code}, request={payload.hex(" ")}: '
+            f'{reason} RX[{len(resp) if resp is not None else 0} B]={raw}')
+        self._logger.warning(self.last_ack_error)
+        return None
 
     def system_startup_start(self, samples:int=0) -> bool:
         """CMD_STARTUP_CONTROL start (sub=1). samples=0 => infinite."""
@@ -5940,7 +5968,10 @@ class Plotter(QWidget):
         """Read current algorithm sections in utils/alg_config.py export format."""
         hdr = dev.get_alg_config_section(0xFF)
         if hdr is None:
-            raise RuntimeError(f'Zařízení {dev.ip}: nelze načíst hlavičku alg_config.')
+            detail = getattr(dev, 'last_alg_config_error', None) or 'Chybí platná odpověď.'
+            raise RuntimeError(
+                f'Zařízení {dev.ip}: nelze načíst hlavičku alg_config '
+                f'(GET_ALG_CONFIG={int(CMD.GET_ALG_CONFIG)}, sekce 0xFF). {detail}')
 
         tag = int(hdr.get('tag', 0))
         schema = int(hdr.get('schema', 0))
@@ -5961,24 +5992,32 @@ class Plotter(QWidget):
 
         sections_out = {}
         missing_sections = []
+        section_errors = {}
         for sec in fdds_alg_config.sections_for_device(device_name):
             res = dev.get_alg_config_section(sec.id)
             if res is None:
                 missing_sections.append(sec.name)
+                section_errors[sec.name] = (
+                    getattr(dev, 'last_alg_config_error', None) or 'Chybí platná odpověď.')
                 continue
             body = res.get('body', b'')
             if len(body) < sec.size:
                 missing_sections.append(sec.name)
+                section_errors[sec.name] = (
+                    f'Sekce 0x{sec.id:02X}: přijato {len(body)} B, minimum je {sec.size} B '
+                    f'(tag=0x{res.get("tag", 0):04X}, schema={res.get("schema", 0)}).')
                 continue
             sections_out[sec.name] = sec.unpack(body)
 
         if not sections_out:
-            raise RuntimeError(f'Zařízení {dev.ip}: nepodařilo se načíst žádnou alg_config sekci.')
+            raise RuntimeError(
+                f'Zařízení {dev.ip}: nepodařilo se načíst žádnou alg_config sekci. '
+                + '; '.join(f'{name}: {detail}' for name, detail in section_errors.items()))
 
         if missing_sections:
             self._logger.warning(
                 f'Zařízení {dev.ip}: chybějící/nesouhlasné alg_config sekce: {", ".join(missing_sections)} '
-                f'(pravděpodobně starší FW schema).')
+                + '; '.join(f'{name}: {detail}' for name, detail in section_errors.items()))
 
         out = {
             'device': device_name,
@@ -5989,6 +6028,7 @@ class Plotter(QWidget):
         }
         if missing_sections:
             out['missing_sections'] = missing_sections
+            out['section_errors'] = section_errors
         return out
 
     def _save_calibration_bundle(self, path=None):
@@ -6009,10 +6049,18 @@ class Plotter(QWidget):
 
         try:
             devices_out = []
+            read_errors = []
             for ip, dev in self.manager.devices.items():
-                cal = self._calibration_from_loaded_id(dev)
-                alg = self._read_alg_config_snapshot(dev)
-                identity = self._identity_from_loaded_id(dev)
+                try:
+                    cal = self._calibration_from_loaded_id(dev)
+                    alg = self._read_alg_config_snapshot(dev)
+                    identity = self._identity_from_loaded_id(dev)
+                except Exception as exc:
+                    self._logger.exception(f'Calibration/config read failed for {ip}')
+                    if requested_path:
+                        raise
+                    read_errors.append({'ip': ip, 'error': str(exc)})
+                    continue
                 devices_out.append({
                     'ip': ip,
                     'cmd_port': int(dev.cmd_port),
@@ -6020,6 +6068,27 @@ class Plotter(QWidget):
                     'calibration': cal,
                     'alg_config': alg,
                 })
+
+            if read_errors:
+                details = '\n\n'.join(f"{item['ip']}: {item['error']}" for item in read_errors)
+                if not devices_out:
+                    QMessageBox.critical(
+                        self, 'Save calibration',
+                        f'Čtení selhalo u všech zařízení. Soubor nebyl uložen.\n\n{details}')
+                    return
+                dialog = QMessageBox(self)
+                dialog.setIcon(QMessageBox.Warning)
+                dialog.setWindowTitle('Save calibration')
+                dialog.setText(
+                    f'Čtení selhalo u {len(read_errors)} zařízení.\n'
+                    f'Uložit zbývající zařízení ({len(devices_out)})?\n\n{details}')
+                save_button = dialog.addButton('Uložit zbytek', QMessageBox.AcceptRole)
+                discard_button = dialog.addButton('Zahodit zbytek', QMessageBox.RejectRole)
+                dialog.setDefaultButton(discard_button)
+                dialog.setEscapeButton(discard_button)
+                dialog.exec_()
+                if dialog.clickedButton() is not save_button:
+                    return
 
             payload = {
                 'format': 'fdds_scada_calibration_alg_config_v1',
@@ -6030,6 +6099,8 @@ class Plotter(QWidget):
                 },
                 'devices': devices_out,
             }
+            if read_errors:
+                payload['read_errors'] = read_errors
 
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(payload, f, indent=2, ensure_ascii=False)
