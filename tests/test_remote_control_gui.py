@@ -156,6 +156,39 @@ class RemoteControlGuiTests(unittest.TestCase):
             self.assertIsNone(device.last_alg_config_error)
             self.assertIsNone(device.last_ack_error)
 
+    def test_command_skips_unrelated_ack_before_alg_config(self):
+        self.manager.add_device('127.0.0.2')
+        device = self.manager.devices['127.0.0.2']
+        code = int(scada.CMD.GET_ALG_CONFIG)
+        stale = bytes.fromhex(
+            '00 00 00 00 17 00 00 00 41 00 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00')
+        current = struct.pack('<HHIHHB', device.PKT_TYPE_ACK, 0, code, 0x1234, 1, 0xFF)
+        command_socket = Mock()
+        command_socket.gettimeout.return_value = scada.RECV_TIMEOUT_S
+        command_socket.recv.side_effect = [stale, current]
+        with patch.object(device, 'cmd_sock', command_socket):
+            result = device.get_alg_config_section(0xFF)
+        self.assertEqual(result, {'tag': 0x1234, 'schema': 1, 'section': 0xFF, 'body': b''})
+        command_socket.send.assert_called_once_with(struct.pack('<I', code) + b'\xff')
+        self.assertEqual(command_socket.recv.call_count, 2)
+        self.assertEqual(command_socket.settimeout.call_args.args, (scada.RECV_TIMEOUT_S,))
+
+    def test_command_unrelated_ack_does_not_extend_deadline(self):
+        self.manager.add_device('127.0.0.2')
+        device = self.manager.devices['127.0.0.2']
+        command_socket = Mock()
+        command_socket.gettimeout.return_value = 0.3
+        command_socket.recv.return_value = struct.pack('<HHI', device.PKT_TYPE_ACK, 0, 23)
+        with patch.object(device, 'cmd_sock', command_socket), \
+             patch.object(scada.time, 'monotonic', side_effect=[100, 100, 100.2, 100.31]):
+            self.assertIsNone(device._send_cmd(49, b'\xff'))
+        command_socket.send.assert_called_once()
+        self.assertEqual(command_socket.recv.call_count, 2)
+        timeouts = [call.args[0] for call in command_socket.settimeout.call_args_list]
+        self.assertAlmostEqual(timeouts[0], 0.3)
+        self.assertAlmostEqual(timeouts[1], 0.1)
+        self.assertEqual(timeouts[2], 0.3)
+
     def test_save_calibration_partial_save_or_discard(self):
         for ip in ('127.0.0.2', '127.0.0.3', '127.0.0.4'):
             self.manager.add_device(ip)

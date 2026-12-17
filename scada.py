@@ -1071,10 +1071,30 @@ class Device:
                 socket_.sendto(pkt, (self.ip, port or self.cmd_port))
             if not expect:
                 return None
+            receive_socket = socket_ or self.cmd_sock
+            original_timeout = receive_socket.gettimeout()
+            deadline = time.monotonic() + (
+                original_timeout if original_timeout is not None else RECV_TIMEOUT_S)
             try:
-                return (socket_ or self.cmd_sock).recv(2048)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    receive_socket.settimeout(remaining)
+                    response = receive_socket.recv(2048)
+                    if len(response) >= STRUCT.ACK.size:
+                        packet_type, state, ack_cmd = STRUCT.ACK.unpack_from(response)
+                        if packet_type == self.PKT_TYPE_ACK and ack_cmd != code:
+                            self._logger.warning(
+                                f'Dev {self.ip}: skipping unrelated ACK cmd={ack_cmd} '
+                                f'while waiting for cmd={code}, state=0x{state:04X}, '
+                                f'RX[{len(response)} B]={response[:64].hex(" ")}')
+                            continue
+                    return response
             except socket.timeout:
                 return None
+            finally:
+                receive_socket.settimeout(original_timeout)
         
     def ping(self, socket_=None, silent=False, port:int|None = None)->bool:
         self.silent_ping = silent
