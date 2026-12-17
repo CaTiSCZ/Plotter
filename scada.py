@@ -27,7 +27,7 @@ import asyncio, struct, socket, sys, time, threading, csv, os, tempfile
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, Tuple, List
+from typing import Dict, Tuple, List, Callable
 from datetime import datetime, timezone
 from contextlib import ExitStack
 
@@ -1062,7 +1062,9 @@ class Device:
         self._refresh_isomon_ring_sizes()
         self.stream_rate_hz[STREAM_WIDE] = float(PACKET_RATE_HZ) / float(agg)
 
-    def _send_cmd(self, code:int, payload:bytes=b'', expect:bool=True, socket_ = None, port:int|None = None):
+    def _send_cmd(self, code:int, payload:bytes=b'', expect:bool=True, socket_ = None,
+                  port:int|None = None,
+                  response_matcher: Callable[[bytes], bool] | None = None):
         with self._cmd_lock:
             pkt = struct.pack('<I', code) + payload
             if socket_ is None:
@@ -1087,6 +1089,14 @@ class Device:
                         if packet_type == self.PKT_TYPE_ACK and ack_cmd != code:
                             self._logger.warning(
                                 f'Dev {self.ip}: skipping unrelated ACK cmd={ack_cmd} '
+                                f'while waiting for cmd={code}, state=0x{state:04X}, '
+                                f'RX[{len(response)} B]={response[:64].hex(" ")}')
+                            continue
+                        if (packet_type == self.PKT_TYPE_ACK and ack_cmd == code
+                                and response_matcher is not None
+                                and not response_matcher(response)):
+                            self._logger.warning(
+                                f'Dev {self.ip}: skipping mismatched ACK cmd={ack_cmd} '
                                 f'while waiting for cmd={code}, state=0x{state:04X}, '
                                 f'RX[{len(response)} B]={response[:64].hex(" ")}')
                             continue
@@ -1164,9 +1174,28 @@ class Device:
     def get_alg_config_section(self, section_id: int) -> dict | None:
         """Read one section of current (RAM) algorithm parameters."""
         self.last_alg_config_error = None
-        res = self._send_cmd_with_ack(int(CMD.GET_ALG_CONFIG), bytes([section_id & 0xFF]))
+        expected_section = section_id & 0xFF
+        ignored_replies = []
+
+        def matches_requested_section(response: bytes) -> bool:
+            if (len(response) < STRUCT.ACK.size + 5
+                    or response[12] != expected_section):
+                ignored_replies.append(response)
+                return False
+            return True
+
+        res = self._send_cmd_with_ack(
+            int(CMD.GET_ALG_CONFIG), bytes([expected_section]),
+            response_matcher=matches_requested_section)
         if res is None:
             self.last_alg_config_error = getattr(self, 'last_ack_error', None) or 'Chybí platná ACK odpověď.'
+            if ignored_replies:
+                ignored = ', '.join(
+                    response[:64].hex(' ') for response in ignored_replies[-3:])
+                self.last_alg_config_error += (
+                    f' Ignorováno {len(ignored_replies)} ACK s jinou/chybějící sekcí: {ignored}.')
+                self._logger.warning(
+                    f'Dev {self.ip} GET_ALG_CONFIG: {self.last_alg_config_error}')
             return None
         state, extra = res
         parsed = self._parse_alg_get(extra)
@@ -1249,6 +1278,39 @@ class Device:
             'calibration_info': calibration_info,
             'isomon_resistors': isomon_resistors,
         }
+
+    def get_ccu_calibration(self, device_idx: int) -> list[dict] | None:
+        """Read the calibration cached by the CCU for one node slot."""
+        if not 0 <= device_idx < GATHERING_DEVICES:
+            raise ValueError(f'Neplatný index CCU slotu: {device_idx}.')
+        res = self._send_cmd_with_ack(
+            int(CMD.GET_CCU_CALIBRATION), bytes([device_idx]))
+        if res is None:
+            return None
+        state, extra = res
+        if state != 0:
+            raise RuntimeError(
+                f'CCU odmítla čtení kalibrace slotu {device_idx} (stav 0x{state:04X}).')
+        if len(extra) < 3:
+            return None
+        actual_idx, channel_count = struct.unpack_from('<BH', extra)
+        if actual_idx != device_idx or channel_count > ACQUISITION_CHANNELS:
+            return None
+
+        channels = []
+        offset = 3
+        for _ in range(channel_count):
+            end = offset + STRUCT.CHANNEL.size
+            if end > len(extra):
+                return None
+            unit_bytes, ch_offset, ch_gain = STRUCT.CHANNEL.unpack(extra[offset:end])
+            channels.append({
+                'unit': unit_bytes.decode('utf-8', errors='replace').rstrip('\x00'),
+                'offset': ch_offset,
+                'gain': ch_gain,
+            })
+            offset = end
+        return channels
 
     def set_calibration(self, channels: list[dict], save: bool = False,
                         calibration_info: dict | None = None,
@@ -1876,10 +1938,11 @@ class Device:
             return None
         return (config_byte, holdoff_ns)
 
-    def _send_cmd_with_ack(self, code:int, payload:bytes=b''):
+    def _send_cmd_with_ack(self, code:int, payload:bytes=b'',
+                           response_matcher: Callable[[bytes], bool] | None = None):
         """Send a command and return (state, extra_bytes) from the ACK, or None."""
         self.last_ack_error = None
-        resp = self._send_cmd(code, payload)
+        resp = self._send_cmd(code, payload, response_matcher=response_matcher)
         if resp is None:
             reason = f'Žádná odpověď do timeoutu {RECV_TIMEOUT_S:g} s.'
         elif len(resp) < 8:
@@ -5960,8 +6023,31 @@ class Plotter(QWidget):
             return calibration
 
         info = getattr(dev, 'info', None)
-        if not info or 'channels' not in info:
+        if dev.role != 'ccu' and (not info or 'channels' not in info):
             info = dev.get_id()
+        is_ccu = dev.role == 'ccu' or (
+            info is not None and int(info.get('fw_id', -1)) == 0)
+        if is_ccu:
+            node_slots = []
+            for device_idx in range(GATHERING_DEVICES):
+                channels = dev.get_ccu_calibration(device_idx)
+                if channels is None:
+                    detail = getattr(dev, 'last_ack_error', None) or 'Neplatná odpověď CCU.'
+                    raise RuntimeError(
+                        f'Zařízení {dev.ip}: nepodařilo se načíst kalibraci CCU slotu '
+                        f'{device_idx}: {detail}')
+                node_slots.append({
+                    'device_idx': device_idx,
+                    'channels': channels,
+                })
+            return {
+                'source': 0,
+                'channels': [],
+                'calibration_info': None,
+                'origin': 'ccu_cached_node_ids',
+                'node_slots': node_slots,
+            }
+
         if not info or 'channels' not in info:
             raise RuntimeError(f'Zařízení {dev.ip} nemá načtené ID/kalibraci.')
 
@@ -5991,19 +6077,31 @@ class Plotter(QWidget):
         if hdr is None:
             detail = getattr(dev, 'last_alg_config_error', None) or 'Chybí platná odpověď.'
             role = getattr(dev, 'role', None)
-            if role in fdds_alg_config.DEVICE_TABLES:
-                probe = min(fdds_alg_config.sections_for_device(role), key=lambda section: section.size)
+            probe_devices = list(fdds_alg_config.DEVICE_TABLES)
+            if role in probe_devices:
+                probe_devices.remove(role)
+                probe_devices.insert(0, role)
+            probe_errors = []
+            for probe_device in probe_devices:
+                probe = min(
+                    fdds_alg_config.sections_for_device(probe_device),
+                    key=lambda section: section.size)
                 candidate = dev.get_alg_config_section(probe.id)
-                if candidate is not None and fdds_alg_config.device_for_tag(candidate['tag']) == role:
+                if (candidate is not None
+                        and fdds_alg_config.device_for_tag(candidate['tag']) == probe_device):
                     hdr = candidate
                     prefetched[probe.id] = candidate
                     self._logger.warning(
                         f'Zařízení {dev.ip}: čtení celého alg_config (0xFF) selhalo: {detail} '
-                        f'Pokračuji po sekcích, hlavička načtena ze sekce {probe.name} (0x{probe.id:02X}).')
-                else:
-                    probe_detail = (getattr(dev, 'last_alg_config_error', None)
-                                    or 'Odpověď neodpovídá očekávanému typu zařízení.')
-                    detail += f' Záložní čtení sekce {probe.name} (0x{probe.id:02X}): {probe_detail}'
+                        f'Pokračuji po sekcích, typ {probe_device}, sekce '
+                        f'{probe.name} (0x{probe.id:02X}).')
+                    break
+                probe_detail = (getattr(dev, 'last_alg_config_error', None)
+                                or 'Odpověď neodpovídá očekávanému typu zařízení.')
+                probe_errors.append(
+                    f'{probe_device}/{probe.name} (0x{probe.id:02X}): {probe_detail}')
+            if hdr is None and probe_errors:
+                detail += ' Záložní čtení sekcí: ' + '; '.join(probe_errors)
             if hdr is None:
                 raise RuntimeError(
                     f'Zařízení {dev.ip}: nelze načíst hlavičku alg_config '

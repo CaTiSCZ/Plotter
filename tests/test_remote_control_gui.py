@@ -128,6 +128,90 @@ class RemoteControlGuiTests(unittest.TestCase):
                     self.assertEqual(payload['devices'][0]['calibration'], calibration)
             error_dialog.assert_not_called()
 
+    def test_get_ccu_calibration_parses_slot_ack(self):
+        self.manager.add_device('127.0.0.2')
+        device = self.manager.devices['127.0.0.2']
+        channels = (
+            scada.STRUCT.CHANNEL.pack(b'V', 0.5, 2.0)
+            + scada.STRUCT.CHANNEL.pack(b'A', -0.25, 4.0)
+        )
+        response = struct.pack('<BH', 2, 2) + channels
+        with patch.object(device, '_send_cmd_with_ack', return_value=(0, response)) as send:
+            result = device.get_ccu_calibration(2)
+        self.assertEqual(result, [
+            {'unit': 'V', 'offset': 0.5, 'gain': 2.0},
+            {'unit': 'A', 'offset': -0.25, 'gain': 4.0},
+        ])
+        send.assert_called_once_with(int(scada.CMD.GET_CCU_CALIBRATION), b'\x02')
+
+    def test_save_calibration_includes_all_ccu_node_slots(self):
+        ip = '127.0.0.2'
+        self.manager.add_device(ip)
+        device = self.manager.devices[ip]
+        device.role = 'node'
+        slot_channels = [
+            [{'unit': 'V', 'offset': float(index), 'gain': 1.0}]
+            for index in range(scada.GATHERING_DEVICES)
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'calibration.json')
+            with patch.object(device, 'get_id',
+                              return_value={'fw_id': 0, 'channels': []}), \
+                 patch.object(device, 'get_ccu_calibration',
+                      side_effect=slot_channels) as read_slot, \
+                 patch.object(self.plotter, '_read_alg_config_snapshot', return_value={}), \
+                 patch.object(self.plotter, '_identity_from_loaded_id', return_value={}):
+                self.plotter._save_calibration_bundle(path=path)
+
+            with open(path, encoding='utf-8') as saved_file:
+                payload = json.load(saved_file)
+        calibration = payload['devices'][0]['calibration']
+        self.assertEqual(calibration['origin'], 'ccu_cached_node_ids')
+        self.assertEqual(calibration['channels'], [])
+        self.assertEqual(calibration['node_slots'], [
+            {'device_idx': index, 'channels': slot_channels[index]}
+            for index in range(scada.GATHERING_DEVICES)
+        ])
+        self.assertEqual(
+            [call.args[0] for call in read_slot.call_args_list],
+            list(range(scada.GATHERING_DEVICES)))
+
+    def test_alg_config_fallback_detects_ccu_when_role_is_unset(self):
+        self.manager.add_device('127.0.0.2')
+        device = self.manager.devices['127.0.0.2']
+        device.role = 'node'
+        node_sections = scada.fdds_alg_config.sections_for_device('node')
+        ccu_sections = scada.fdds_alg_config.sections_for_device('ccu')
+        ccu_tag = scada.fdds_alg_config.DEVICE_TABLES['ccu']['tag']
+        node_probe = min(node_sections, key=lambda section: section.size)
+        ccu_probe = min(ccu_sections, key=lambda section: section.size)
+
+        def read_section(section_id):
+            if section_id == 0xFF:
+                device.last_alg_config_error = 'header timeout'
+                return None
+            section = next(
+                (item for item in ccu_sections if item.id == section_id), None)
+            if section is None:
+                device.last_alg_config_error = 'unsupported section'
+                return None
+            device.last_alg_config_error = None
+            return {
+                'tag': ccu_tag,
+                'schema': 1,
+                'section': section_id,
+                'body': bytes(section.size),
+            }
+
+        with patch.object(device, 'get_alg_config_section', side_effect=read_section) as read:
+            snapshot = self.plotter._read_alg_config_snapshot(device)
+        self.assertEqual(snapshot['device'], 'ccu')
+        self.assertEqual([call.args[0] for call in read.call_args_list[:3]],
+                         [0xFF, node_probe.id, ccu_probe.id])
+        self.assertEqual(
+            set(snapshot['sections']),
+            {section.name for section in ccu_sections})
+
     def test_alg_config_read_diagnostics(self):
         self.manager.add_device('127.0.0.2')
         device = self.manager.devices['127.0.0.2']
@@ -197,6 +281,22 @@ class RemoteControlGuiTests(unittest.TestCase):
         command_socket.send.assert_called_once_with(struct.pack('<I', code) + b'\xff')
         self.assertEqual(command_socket.recv.call_count, 2)
         self.assertEqual(command_socket.settimeout.call_args.args, (scada.RECV_TIMEOUT_S,))
+
+    def test_command_skips_stale_alg_config_section_ack(self):
+        self.manager.add_device('127.0.0.2')
+        device = self.manager.devices['127.0.0.2']
+        code = int(scada.CMD.GET_ALG_CONFIG)
+        tag = scada.fdds_alg_config.DEVICE_TABLES['node']['tag']
+        stale = struct.pack('<HHIHHB', device.PKT_TYPE_ACK, 0, code, tag, 1, 0xFF)
+        current = struct.pack('<HHIHHB', device.PKT_TYPE_ACK, 0, code, tag, 1, 0x02)
+        command_socket = Mock()
+        command_socket.gettimeout.return_value = scada.RECV_TIMEOUT_S
+        command_socket.recv.side_effect = [stale, current]
+        with patch.object(device, 'cmd_sock', command_socket):
+            result = device.get_alg_config_section(0x02)
+        self.assertEqual(result, {'tag': tag, 'schema': 1, 'section': 0x02, 'body': b''})
+        command_socket.send.assert_called_once_with(struct.pack('<I', code) + b'\x02')
+        self.assertEqual(command_socket.recv.call_count, 2)
 
     def test_command_unrelated_ack_does_not_extend_deadline(self):
         self.manager.add_device('127.0.0.2')

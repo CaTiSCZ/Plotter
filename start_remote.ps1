@@ -36,7 +36,8 @@ if (-not $PythonExe) { $PythonExe = (Get-Command python -ErrorAction SilentlyCon
 if (-not $PythonExe) { Write-Error "Python not found on PATH"; exit 1 }
 
 $ScadaScript = Join-Path $ScriptDir "scada.py"
-$ApiBase = "http://$ApiAddress/api/v1"
+$ApiProbeAddress = $ApiAddress -replace '^0\.0\.0\.0:', '127.0.0.1:'
+$ApiBase = "http://$ApiProbeAddress/api/v1"
 
 function Invoke-Api {
     param([string]$Method, [string]$Path, $Body = $null)
